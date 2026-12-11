@@ -93,7 +93,7 @@ const MOVE_CONTACTS = (process.env.MOVE_CONTACTS || "true").toLowerCase() === "t
 const PHONE_CELL_ID = process.env.PHONE_CELL_ID || "143332"; // account specific column ids
 const EMAIL_CELL_ID = process.env.EMAIL_CELL_ID || "143333";
 const LIST_LABEL = process.env.LIST_LABEL || "Off Market"; // only used in log lines
-const MIN_LIST_PRICE = Number(process.env.MIN_LIST_PRICE || 150000); // leads listed below this are not sent
+const MIN_LIST_PRICE = Number(process.env.MIN_LIST_PRICE || 250000); // leads listed below this are not sent
 const DEBUG_FIELDS = process.env.DEBUG_FIELDS === "1"; // dump labels + phone markup for the first lead
 
 if (!EMAIL || !PASSWORD || !GHL_TOKEN || !GHL_LOCATION_ID) {
@@ -102,7 +102,7 @@ if (!EMAIL || !PASSWORD || !GHL_TOKEN || !GHL_LOCATION_ID) {
 }
 
 // Destination folder. It must already exist in Vulcan7, the script only moves into it.
-const folderName = process.env.FOLDER_NAME || "Moved to GHL";
+const folderName = process.env.FOLDER_NAME || "Expired Moved to GHL";
 
 // "$249,900" -> 249900. Returns null when the text has no readable number.
 function parsePrice(text) {
@@ -343,6 +343,15 @@ const selectFolderInPage = (targetFolderName) => {
   const normalize = (s) => (s || "").replace(/\s+/g, " ").trim();
   const titleOf = (el) => normalize(el.getAttribute("title") || el.textContent || "");
   const target = normalize(targetFolderName);
+
+  // Current Vulcan7 layout: each folder is a <button role="menuitem"> in the Move menu
+  const menuButtons = Array.from(document.querySelectorAll('[role="menuitem"]'))
+    .filter((el) => el.getClientRects().length > 0 && normalize(el.textContent) === target);
+  if (menuButtons.length) {
+    menuButtons[0].scrollIntoView({ block: "center" });
+    menuButtons[0].click();
+    return { status: "clicked", matches: menuButtons.length, visible: menuButtons.length };
+  }
 
   let items = Array.from(document.querySelectorAll("li.move-contacts-folder[title]"));
   if (!items.length) {
@@ -855,6 +864,11 @@ const selectFolderInPage = (targetFolderName) => {
 
     console.log("✅ Selected all contacts via master checkbox.");
 
+    // Remember exactly which contacts are on the page, so the move can be checked afterwards
+    const idsBeforeMove = await page.$$eval("tr[data-itemid]", (rows) =>
+      rows.map((r) => r.getAttribute("data-itemid")).filter(Boolean)
+    );
+
     // Open move menu
     await page.waitForSelector("#cm_move_button", { visible: true, timeout: 120000 });
     await page.click("#cm_move_button");
@@ -862,7 +876,8 @@ const selectFolderInPage = (targetFolderName) => {
 
     // Wait for dropdown items
     await page.waitForFunction(() => {
-      return document.querySelectorAll("li.move-contacts-folder[title]").length > 0 ||
+      return document.querySelectorAll('[role="menuitem"]').length > 0 ||
+             document.querySelectorAll("li.move-contacts-folder[title]").length > 0 ||
              document.querySelectorAll("#cm_move_dropdown li, .dropdown-menu li").length > 0;
     }, { timeout: 10000 });
 
@@ -897,46 +912,56 @@ const selectFolderInPage = (targetFolderName) => {
     }
     await sleep(1500);
 
-    // Confirm modal if it appears
+    // Confirm dialog. Vulcan7 asks "Are you sure you want to move N contacts to ...?" with Cancel and Okay.
+    let dialogSeen = false;
     try {
-      await page.waitForSelector("#bulk_actions_modal", { visible: true, timeout: 5000 });
-
-      const confirmed = await page.evaluate(() => {
-        const modal = document.querySelector("#bulk_actions_modal");
-        if (!modal) return false;
-
-        const buttons = Array.from(modal.querySelectorAll("button"));
-        const btn = buttons.find((b) =>
-          /okay|ok|move|confirm/i.test((b.textContent || "").trim())
-        );
-
-        if (btn) {
-          btn.click();
-          return true;
-        }
-
-        const primary = modal.querySelector("button.btn.btn-primary");
-        if (primary) {
-          primary.click();
-          return true;
-        }
-
-        return false;
+      await page.waitForFunction(
+        () => /are you sure you want to move/i.test(document.body.innerText || ""),
+        { timeout: 10000 }
+      );
+      dialogSeen = true;
+      const clicked = await page.evaluate(() => {
+        const showing = (el) => el.getClientRects().length > 0;
+        const btn = Array.from(document.querySelectorAll('button, [role="button"]'))
+          .filter(showing)
+          .find((b) => /^(okay|ok|yes|confirm)$/i.test((b.textContent || "").replace(/\s+/g, " ").trim()));
+        if (!btn) return null;
+        btn.click();
+        return (btn.textContent || "").trim();
       });
-
-      if (confirmed) {
-        console.log("🟢 Confirmed move modal.");
-        await sleep(3000);
+      if (clicked) {
+        console.log(`🟢 Confirmed move dialog (clicked "${clicked}").`);
       } else {
-        console.warn("⚠️ Move modal appeared, but confirm button was not found.");
+        throw new Error("The move confirmation dialog appeared, but its Okay button was not found.");
       }
-    } catch {
-      console.log("ℹ️ No confirmation modal appeared.");
+    } catch (e) {
+      if (dialogSeen) throw e;
+      console.log("ℹ️ No move confirmation dialog appeared, checking the result directly.");
     }
 
     // Give Vulcan7 time to process
     await sleep(4000);
-    console.log(`✅ Move attempt finished for folder "${folderName}"`);
+
+    // Check the move really happened: the contacts that were selected should be gone from this list
+    let stillThere = idsBeforeMove;
+    for (let check = 1; check <= 3 && stillThere.length > 0; check++) {
+      await gotoWithRetry(page, CONTACTS_URL);
+      await page.waitForFunction(
+        () => document.querySelector("tr[data-itemid]") || /\b0 of 0\b|no contacts/i.test(document.body.innerText || ""),
+        { timeout: 30000 }
+      ).catch(() => {});
+      await sleep(2000);
+      const nowIds = new Set(await page.$$eval("tr[data-itemid]", (rows) => rows.map((r) => r.getAttribute("data-itemid"))));
+      stillThere = idsBeforeMove.filter((id) => nowIds.has(id));
+      if (stillThere.length > 0 && check < 3) {
+        console.log(`ℹ️ ${stillThere.length} of ${idsBeforeMove.length} contacts still show in the list, checking again in 8 seconds (${check}/3).`);
+        await sleep(8000);
+      }
+    }
+    if (stillThere.length > 0) {
+      throw new Error(`The move to "${folderName}" did not take effect: ${stillThere.length} of ${idsBeforeMove.length} contacts are still in the list.`);
+    }
+    console.log(`✅ Moved ${idsBeforeMove.length} contact(s) to "${folderName}" (checked: none remain in the list).`);
   } catch (err) {
     console.error("❌ Script Error:", err);
     try {
